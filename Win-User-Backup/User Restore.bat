@@ -8,19 +8,9 @@ cd /d "%~dp0"
 :: Non-destructive: nothing is deleted and existing files are never overwritten.
 :: ============================================================================
 
-:: ---- Auto-elevate via PowerShell RunAs ------------------------------------
-:: The /elevated flag stops an endless relaunch loop if elevation fails.
-fltmc >nul 2>&1
-if errorlevel 1 (
-    if /i "%~1"=="/elevated" (
-        echo Administrator privileges are required but could not be obtained.
-        pause
-        exit /b 1
-    )
-    set "SelfPath=%~f0"
-    powershell -NoProfile -Command "try { Start-Process -FilePath $env:SelfPath -ArgumentList '/elevated' -Verb RunAs -ErrorAction Stop } catch { }"
-    exit /b
-)
+:: No administrator rights are needed or requested: this restores into
+:: the current user's own folders, and elevating through a different admin
+:: account would make %USERPROFILE% and HKCU point at that account instead.
 
 setlocal EnableDelayedExpansion
 color 0B
@@ -28,6 +18,9 @@ title User Profile Restore
 
 set "BackupRoot=C:\User Backup"
 set "Errors=0"
+set "DoneCount=0"
+set "SkipCount=0"
+set "FailCount=0"
 
 cls
 echo +============================================================+
@@ -68,7 +61,11 @@ call :RestoreFolder "Pictures"  "My Pictures"
 call :RestoreFolder "Videos"    "My Video"
 
 echo.
-if "!Errors!"=="0" (
+echo Folders: !DoneCount! done, !SkipCount! skipped, !FailCount! failed.
+if "!DoneCount!"=="0" (
+    echo ERROR: Nothing was restored - no backup folder could be processed.
+    set "Errors=1"
+) else if "!Errors!"=="0" (
     echo Restore completed successfully.
 ) else (
     echo Restore completed with errors.
@@ -87,6 +84,7 @@ exit /b %Errors%
 set "Name=%~1"
 call :PrintPrefix
 if not exist "!BackupRoot!\!Name!\" (
+    set /a SkipCount+=1
     call :PrintStatus "  SKIP  "
     goto :eof
 )
@@ -94,8 +92,10 @@ call :ResolveFolder "%~2"
 robocopy "!BackupRoot!\!Name!" "!Resolved!" /E /COPY:DAT /DCOPY:DAT /XJ /XC /XN /XO /R:1 /W:1 /NP /NDL /NFL /NJH /NJS >nul 2>&1
 if errorlevel 8 (
     set "Errors=1"
+    set /a FailCount+=1
     call :PrintStatus " FAILED "
 ) else (
+    set /a DoneCount+=1
     call :PrintStatus "  DONE  "
 )
 goto :eof

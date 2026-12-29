@@ -7,19 +7,9 @@ cd /d "%~dp0"
 :: Copies the current user's standard folders to "C:\User Backup".
 :: ============================================================================
 
-:: ---- Auto-elevate via PowerShell RunAs ------------------------------------
-:: The /elevated flag stops an endless relaunch loop if elevation fails.
-fltmc >nul 2>&1
-if errorlevel 1 (
-    if /i "%~1"=="/elevated" (
-        echo Administrator privileges are required but could not be obtained.
-        pause
-        exit /b 1
-    )
-    set "SelfPath=%~f0"
-    powershell -NoProfile -Command "try { Start-Process -FilePath $env:SelfPath -ArgumentList '/elevated' -Verb RunAs -ErrorAction Stop } catch { }"
-    exit /b
-)
+:: No administrator rights are needed or requested: this copies the
+:: current user's own folders, and elevating through a different admin
+:: account would make %USERPROFILE% and HKCU point at that account instead.
 
 setlocal EnableDelayedExpansion
 color 0B
@@ -27,6 +17,9 @@ title User Profile Backup
 
 set "BackupRoot=C:\User Backup"
 set "Errors=0"
+set "DoneCount=0"
+set "SkipCount=0"
+set "FailCount=0"
 
 cls
 echo +============================================================+
@@ -36,12 +29,17 @@ echo.
 echo Target Path  : !BackupRoot!
 echo User Profile : !USERPROFILE!
 echo.
+echo WARNING: "!BackupRoot!" is on the same disk as Windows ^(drive C:^).
+echo          It does NOT protect against disk failure or a reinstall that
+echo          formats the drive. Copy it to another drive afterwards.
+echo.
 
-:: ---- Zero log files: purge stray logs, make sure the target exists --------
-if exist "!BackupRoot!\*.log" del /f /q "!BackupRoot!\*.log" >nul 2>&1
+:: ---- Make sure the target exists -------------------------------------------
 if not exist "!BackupRoot!\" mkdir "!BackupRoot!" >nul 2>&1
 if not exist "!BackupRoot!\" (
-    echo ERROR: Cannot create the target folder.
+    echo ERROR: Cannot create the target folder "!BackupRoot!".
+    echo        If an older elevated version created it and it is not
+    echo        writable by your account, delete or rename it and re-run.
     echo.
     call :Countdown
     exit /b 1
@@ -56,7 +54,11 @@ call :BackupFolder "Pictures"  "My Pictures"
 call :BackupFolder "Videos"    "My Video"
 
 echo.
-if "!Errors!"=="0" (
+echo Folders: !DoneCount! done, !SkipCount! skipped, !FailCount! failed.
+if "!DoneCount!"=="0" (
+    echo ERROR: Nothing was backed up - no folder could be processed.
+    set "Errors=1"
+) else if "!Errors!"=="0" (
     echo Backup completed successfully.
 ) else (
     echo Backup completed with errors.
@@ -74,14 +76,17 @@ set "Name=%~1"
 call :PrintPrefix
 call :ResolveFolder "%~2"
 if not defined Resolved (
+    set /a SkipCount+=1
     call :PrintStatus "  SKIP  "
     goto :eof
 )
 robocopy "!Resolved!" "!BackupRoot!\!Name!" /E /COPY:DAT /DCOPY:DAT /XJ /XD "!BackupRoot!" /R:1 /W:1 /NP /NDL /NFL /NJH /NJS >nul 2>&1
 if errorlevel 8 (
     set "Errors=1"
+    set /a FailCount+=1
     call :PrintStatus " FAILED "
 ) else (
+    set /a DoneCount+=1
     call :PrintStatus "  DONE  "
 )
 goto :eof

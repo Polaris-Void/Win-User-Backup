@@ -1,4 +1,19 @@
 @echo off
+setlocal EnableExtensions DisableDelayedExpansion
+:: Capture environment paths while delayed expansion is still off,
+:: so a "!" pair inside %TEMP%/%USERPROFILE%/OneDrive paths is not
+:: re-scanned as a variable later; the saved copies are only ever
+:: expanded with !...!, whose value is not re-scanned.
+set "SavedTEMP=%TEMP%"
+set "SavedUSERPROFILE=%USERPROFILE%"
+set "SavedOneDrive=%OneDrive%"
+set "SavedOneDriveConsumer=%OneDriveConsumer%"
+set "SavedOneDriveCommercial=%OneDriveCommercial%"
+set "BackupRoot=%SystemDrive%\User Backup"
+:: Remember the console code page so it can be restored on exit
+:: (matters when run from an existing console, not double-click).
+for /f "tokens=2 delims=:" %%C in ('chcp') do set "OrigCP=%%C"
+set "OrigCP=%OrigCP: =%"
 setlocal EnableExtensions EnableDelayedExpansion
 :: UTF-8 console, so non-ASCII folder paths read back from the
 :: PowerShell registry helper below are not mangled by a legacy
@@ -18,7 +33,6 @@ chcp 65001 >nul
 color 0B
 title User Profile Restore
 
-set "BackupRoot=%SystemDrive%\User Backup"
 set "Errors=0"
 set "DoneCount=0"
 set "SkipCount=0"
@@ -38,6 +52,7 @@ if not exist "!BackupRoot!\" (
     echo.
     call :Countdown
     color
+    call :RestoreConsole
     exit /b 1
 )
 
@@ -52,11 +67,12 @@ if !errorlevel! NEQ 1 (
     echo.
     call :Countdown
     color
+    call :RestoreConsole
     exit /b 2
 )
 echo.
 
-set "LogFile=%TEMP%\Win-User-Backup-restore.log"
+set "LogFile=!SavedTEMP!\Win-User-Backup-restore.log"
 del "!LogFile!" >nul 2>&1
 echo Robocopy log: !LogFile!
 echo.
@@ -74,14 +90,19 @@ echo Folders: !DoneCount! done, !SkipCount! skipped, !FailCount! failed.
 if "!DoneCount!"=="0" (
     echo ERROR: Nothing was restored - no backup folder could be processed.
     set "Errors=1"
-) else if "!Errors!"=="0" (
-    echo Restore completed successfully.
-) else (
+) else if not "!Errors!"=="0" (
     echo Restore completed with errors.
+) else if not "!SkipCount!"=="0" (
+    echo Restore completed with warnings - !SkipCount! folder^(s^) were SKIPPED
+    echo and were NOT restored. This is reported as an error exit code.
+    set "Errors=1"
+) else (
+    echo Restore completed successfully.
 )
 echo.
 call :Countdown
 color
+call :RestoreConsole
 exit /b %Errors%
 
 
@@ -99,10 +120,31 @@ if not exist "!BackupRoot!\!Name!\" (
     goto :eof
 )
 call :ResolveFolder "%~2"
+if "!ResolveFailed!"=="1" (
+    set "Errors=1"
+    set /a FailCount+=1
+    call :PrintStatus " FAILED "
+    echo         Registry location could not be read; no fallback folder was used.
+    goto :eof
+)
 if not defined Resolved (
     set "Errors=1"
     set /a FailCount+=1
     call :PrintStatus " FAILED "
+    goto :eof
+)
+if /i "!Resolved!"=="!BackupRoot!" (
+    set "Errors=1"
+    set /a FailCount+=1
+    call :PrintStatus " FAILED "
+    echo         Recorded folder is the backup folder itself; refusing.
+    goto :eof
+)
+if "!Resolved:~3!"=="" (
+    set "Errors=1"
+    set /a FailCount+=1
+    call :PrintStatus " FAILED "
+    echo         Recorded folder is a drive root ^(!Resolved!^); refusing.
     goto :eof
 )
 robocopy "!BackupRoot!\!Name!" "!Resolved!" /E /COPY:DAT /DCOPY:DAT /XJ /XC /XN /XO /R:1 /W:1 /NP /NDL /NFL /NJH /NJS /LOG+:"!LogFile!" >nul 2>&1
@@ -135,28 +177,43 @@ goto :eof
 :ResolveFolder
 set "Resolved="
 set "RegData="
+set "ResolveFailed=0"
 set "RegValueName=%~1"
-set "XRD_FILE=%TEMP%\~xrd_%RANDOM%%RANDOM%.tmp"
-powershell -NoProfile -Command "try { $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'); if ($null -eq $k) { exit 1 }; $v=$k.GetValue($env:RegValueName,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); if ($null -eq $v) { exit 1 }; $s=[Environment]::ExpandEnvironmentVariables([string]$v); if ([string]::IsNullOrWhiteSpace($s)) { exit 1 }; [IO.File]::WriteAllText($env:XRD_FILE,$s+[Environment]::NewLine,(New-Object Text.UTF8Encoding($false))) } catch { exit 1 }" >nul 2>&1
-if errorlevel 1 goto :ResolveNoRegistry
+set "XRD_FILE=!SavedTEMP!\~xrd_!RANDOM!!RANDOM!.tmp"
+:: Exit codes: 0 = value read, 2 = no registry value (fallback is
+:: allowed), 1 = the read itself failed (PowerShell blocked or
+:: missing, access error, temp file unwritable). A failed read
+:: must NEVER fall back to a different folder: the recorded path
+:: is authoritative, so the folder is reported FAILED instead.
+powershell -NoProfile -Command "try { $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'); if ($null -eq $k) { exit 2 }; $v=$k.GetValue($env:RegValueName,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); if ($null -eq $v) { exit 2 }; $s=[Environment]::ExpandEnvironmentVariables([string]$v).Trim(); if ([string]::IsNullOrWhiteSpace($s)) { exit 2 }; [IO.File]::WriteAllText($env:XRD_FILE,$s+[Environment]::NewLine,(New-Object Text.UTF8Encoding($false))) } catch { exit 1 }" >nul 2>&1
+set "RegExit=!errorlevel!"
+if "!RegExit!"=="2" goto :ResolveNoRegistry
+if not "!RegExit!"=="0" goto :ResolveError
 set /p "RegData="<"!XRD_FILE!"
 del "!XRD_FILE!" >nul 2>&1
 if defined RegData (
     set "Resolved=!RegData!"
     goto :ResolveDone
 )
+goto :ResolveError
+
+:ResolveError
+del "!XRD_FILE!" >nul 2>&1
+set "Resolved="
+set "ResolveFailed=1"
+goto :eof
 
 :ResolveNoRegistry
 del "!XRD_FILE!" >nul 2>&1
 :: No registry value: standard profile folder, then OneDrive folders.
-if exist "!USERPROFILE!\!Name!\" set "Resolved=!USERPROFILE!\!Name!"
+if exist "!SavedUSERPROFILE!\!Name!\" set "Resolved=!SavedUSERPROFILE!\!Name!"
 if defined Resolved goto :ResolveDone
-for %%R in ("%OneDrive%" "%OneDriveConsumer%" "%OneDriveCommercial%" "%USERPROFILE%\OneDrive") do (
+for %%R in ("!SavedOneDrive!" "!SavedOneDriveConsumer!" "!SavedOneDriveCommercial!" "!SavedUSERPROFILE!\OneDrive") do (
     if not defined Resolved if not "%%~R"=="" if exist "%%~R\!Name!\" set "Resolved=%%~R\!Name!"
 )
 
 if defined Resolved goto :ResolveDone
-set "Resolved=!USERPROFILE!\!Name!"
+set "Resolved=!SavedUSERPROFILE!\!Name!"
 
 :ResolveDone
 if defined Resolved if not "!Resolved:~3!"=="" if "!Resolved:~-1!"=="\" set "Resolved=!Resolved:~0,-1!"
@@ -175,6 +232,16 @@ goto :eof
 
 :PrintStatus
 echo [%~1]
+goto :eof
+
+
+:: ============================================================================
+:: :RestoreConsole - put the original console code page back.
+:: (The colour is reset to the console default by "color" and the
+:: window title stays; neither original value can be read back.)
+:: ============================================================================
+:RestoreConsole
+if defined OrigCP chcp !OrigCP! >nul 2>&1
 goto :eof
 
 

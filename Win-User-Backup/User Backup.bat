@@ -1,21 +1,23 @@
 @echo off
-setlocal EnableExtensions DisableDelayedExpansion
-cd /d "%~dp0"
+setlocal EnableExtensions EnableDelayedExpansion
+:: UTF-8 console, so non-ASCII folder paths read back from the
+:: PowerShell registry helper below are not mangled by a legacy
+:: OEM code page. (In a double-clicked window this closes with it.)
+chcp 65001 >nul
 
 :: ============================================================================
 :: User Backup.bat
-:: Copies the current user's standard folders to "C:\User Backup".
+:: Copies the current user's standard folders to "%SystemDrive%\User Backup".
 :: ============================================================================
 
 :: No administrator rights are needed or requested: this copies the
 :: current user's own folders, and elevating through a different admin
 :: account would make %USERPROFILE% and HKCU point at that account instead.
 
-setlocal EnableDelayedExpansion
 color 0B
 title User Profile Backup
 
-set "BackupRoot=C:\User Backup"
+set "BackupRoot=%SystemDrive%\User Backup"
 set "Errors=0"
 set "DoneCount=0"
 set "SkipCount=0"
@@ -29,7 +31,7 @@ echo.
 echo Target Path  : !BackupRoot!
 echo User Profile : !USERPROFILE!
 echo.
-echo WARNING: "!BackupRoot!" is on the same disk as Windows ^(drive C:^).
+echo WARNING: "!BackupRoot!" is on the same disk as Windows ^(%SystemDrive%^).
 echo          It does NOT protect against disk failure or a reinstall that
 echo          formats the drive. Copy it to another drive afterwards.
 echo.
@@ -42,8 +44,14 @@ if not exist "!BackupRoot!\" (
     echo        writable by your account, delete or rename it and re-run.
     echo.
     call :Countdown
+    color
     exit /b 1
 )
+
+set "LogFile=!BackupRoot!\backup.log"
+del "!LogFile!" >nul 2>&1
+echo Robocopy log: !LogFile!
+echo.
 
 :: ---- Folders: display name, "User Shell Folders" registry value name ------
 call :BackupFolder "Desktop"   "Desktop"
@@ -65,6 +73,7 @@ if "!DoneCount!"=="0" (
 )
 echo.
 call :Countdown
+color
 exit /b %Errors%
 
 
@@ -80,7 +89,13 @@ if not defined Resolved (
     call :PrintStatus "  SKIP  "
     goto :eof
 )
-robocopy "!Resolved!" "!BackupRoot!\!Name!" /E /COPY:DAT /DCOPY:DAT /XJ /XD "!BackupRoot!" /R:1 /W:1 /NP /NDL /NFL /NJH /NJS >nul 2>&1
+if not exist "!Resolved!\" (
+    set /a SkipCount+=1
+    call :PrintStatus "  SKIP  "
+    echo         Recorded folder not found: !Resolved!
+    goto :eof
+)
+robocopy "!Resolved!" "!BackupRoot!\!Name!" /E /COPY:DAT /DCOPY:DAT /XJ /XD "!BackupRoot!" /R:1 /W:1 /NP /NDL /NFL /NJH /NJS /LOG+:"!LogFile!" >nul 2>&1
 if errorlevel 8 (
     set "Errors=1"
     set /a FailCount+=1
@@ -94,60 +109,45 @@ goto :eof
 
 :: ============================================================================
 :: :ResolveFolder  [registry value name]
-:: Sets "Resolved" to the source folder, or leaves it undefined if none exists.
-:: Order: registry (User Shell Folders), then standard profile, then OneDrive folders.
+:: Sets "Resolved" to the folder, or leaves it undefined if none exists.
+:: The registry ("User Shell Folders") location is AUTHORITATIVE when a
+:: value exists: if that folder is currently missing (for example its
+:: drive is disconnected), the folder is reported SKIP instead of
+:: silently backing up a different standard/OneDrive folder under its
+:: name. The standard profile path and OneDrive folders are only used
+:: when there is no registry value at all.
+:: The registry value is read by PowerShell directly (not parsed from
+:: "reg query" console output) and returned through a UTF-8 temporary
+:: file, so paths with non-ASCII characters, spaces, quotes or special
+:: batch characters (^ & ! %) survive intact. This script runs with
+:: code page 65001 (UTF-8) so "set /p" reads that file correctly.
 :: ============================================================================
 :ResolveFolder
 set "Resolved="
-set "RegLine="
 set "RegData="
+set "RegValueName=%~1"
+set "XRD_FILE=%TEMP%\~xrd_%RANDOM%%RANDOM%.tmp"
+powershell -NoProfile -Command "try { $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'); if ($null -eq $k) { exit 1 }; $v=$k.GetValue($env:RegValueName,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); if ($null -eq $v) { exit 1 }; $s=[Environment]::ExpandEnvironmentVariables([string]$v); if ([string]::IsNullOrWhiteSpace($s)) { exit 1 }; [IO.File]::WriteAllText($env:XRD_FILE,$s+[Environment]::NewLine,(New-Object Text.UTF8Encoding($false))) } catch { exit 1 }" >nul 2>&1
+if errorlevel 1 goto :ResolveNoRegistry
+set /p "RegData="<"!XRD_FILE!"
+del "!XRD_FILE!" >nul 2>&1
+if defined RegData (
+    set "Resolved=!RegData!"
+    goto :ResolveDone
+)
 
-:: 1) Registry. Split on the value TYPE so names with spaces stay intact.
-for /f "delims=" %%L in ('reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" /v "%~1" 2^>nul ^| findstr /i /c:"REG_"') do set "RegLine=%%L"
-if not defined RegLine goto :ResolveStandard
-set "RegData=!RegLine:*REG_EXPAND_SZ=!"
-if "!RegData!"=="!RegLine!" set "RegData=!RegLine:*REG_SZ=!"
-for /f "tokens=* delims= " %%D in ("!RegData!") do set "RegData=%%D"
-if "!RegData: =!"=="" set "RegData="
-set "RegData=!RegData:"=!"
-call :ExpandRegData
-if defined RegData if exist "!RegData!\" set "Resolved=!RegData!"
-if defined Resolved goto :ResolveDone
-
-:ResolveStandard
-:: 2) Standard profile folder.
+:ResolveNoRegistry
+del "!XRD_FILE!" >nul 2>&1
+:: No registry value: standard profile folder, then OneDrive folders.
 if exist "!USERPROFILE!\!Name!\" set "Resolved=!USERPROFILE!\!Name!"
 if defined Resolved goto :ResolveDone
-
-:: 3) OneDrive sync folders.
 for %%R in ("%OneDrive%" "%OneDriveConsumer%" "%OneDriveCommercial%" "%USERPROFILE%\OneDrive") do (
     if not defined Resolved if not "%%~R"=="" if exist "%%~R\!Name!\" set "Resolved=%%~R\!Name!"
 )
 
 :ResolveDone
-if defined Resolved if "!Resolved:~-1!"=="\" set "Resolved=!Resolved:~0,-1!"
+if defined Resolved if not "!Resolved:~3!"=="" if "!Resolved:~-1!"=="\" set "Resolved=!Resolved:~0,-1!"
 goto :eof
-
-
-:: ============================================================================
-:: :ExpandRegData
-:: Resolves %USERPROFILE%-style variables inside RegData without re-parsing
-:: the value as a batch line (the old "call set" pattern). The value travels
-:: to and from PowerShell through a temporary file, so batch special
-:: characters (^ & ! %) in a folder path can never execute or corrupt
-:: anything. Unresolvable values are left as-is; the caller's "if exist"
-:: check then simply skips them.
-:: ============================================================================
-:ExpandRegData
-if not defined RegData exit /b 0
-set "XRD_FILE=%TEMP%\~xrd_%RANDOM%%RANDOM%.tmp"
->"!XRD_FILE!" echo(!RegData!
-powershell -NoProfile -Command "$f=$env:XRD_FILE; $raw=[IO.File]::ReadAllText($f).Trim(); [IO.File]::WriteAllText($f, [Environment]::ExpandEnvironmentVariables($raw))" >nul 2>&1
-set "RegData="
-set /p "RegData="<!XRD_FILE!"
-del "!XRD_FILE!" >nul 2>&1
-exit /b 0
-
 
 
 :: ============================================================================

@@ -26,9 +26,10 @@ Two batch scripts copy the six standard user folders — Desktop, Downloads, Doc
 - **Confirmation first** — Backup and Restore both ask for confirmation (Y/N) before anything is created, deleted or overwritten; cancelling Backup changes nothing and exits with code `2`
 - **Non-destructive restore** — only copies files that are missing; existing files are never overwritten or deleted (`/XC /XN /XO`, no `/MIR` or `/PURGE`)
 - **Backup overwrites its own copy** — files Robocopy sees as changed (by size/timestamp) replace the previous backup in `%SystemDrive%\User Backup`; an older source file can overwrite a newer backup copy, and a change with identical size and timestamp may be missed. Nothing in your profile is touched
+- **A recorded folder inside the backup itself is refused** — if a shell folder points into `%SystemDrive%\User Backup` (or the check itself cannot run), that folder is reported FAILED instead of a no-op DONE
 - **Junctions skipped** (`/XJ`) so redirected folders cannot cause loops or double copies — but files reachable only through a junction are therefore not backed up
 - **No administrator rights** — these are your own folders; elevating through a different admin account would point `%USERPROFILE%` and the registry at that account instead
-- Per-folder DONE / SKIP / FAILED status with a final count and a Robocopy log (`backup.log` in the backup folder; restore log in `%TEMP%`) — DONE means Robocopy reported no serious error, not that every single file was copied; if zero folders could be processed, or any folder is SKIPPED or FAILED, the final message says so and the exit code is `1`, never a plain success with code `0` (exit codes: `0` all done, `1` error/incomplete, `2` cancelled)
+- Per-folder DONE / SKIP / FAILED status with a final count and a Robocopy log (`backup.log` in the backup folder; restore log with a random name in `%TEMP%`; if the log path is a folder, the script stops with a clear error instead of waiting on a delete prompt) — DONE means Robocopy reported no serious error, not that every single file was copied; if zero folders could be processed, or any folder is SKIPPED or FAILED, the final message says so and the exit code is `1`, never a plain success with code `0` (exit codes: `0` all done, `1` error/incomplete, `2` cancelled)
 - 10-second auto-close countdown (any key exits)
 
 ## Requirements

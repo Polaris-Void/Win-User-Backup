@@ -92,6 +92,15 @@ if not exist "!BackupRoot!\" (
 )
 
 set "LogFile=!BackupRoot!\backup.log"
+if exist "!LogFile!\" (
+    echo ERROR: "!LogFile!" is a folder, not a log file.
+    echo        Rename or delete that folder and re-run.
+    echo.
+    call :Countdown
+    color
+    call :RestoreConsole
+    exit /b 1
+)
 del "!LogFile!" >nul 2>&1
 echo Robocopy log: !LogFile!
 echo.
@@ -149,6 +158,21 @@ if /i "!Resolved!"=="!BackupRoot!" (
     set /a FailCount+=1
     call :PrintStatus " FAILED "
     echo         Recorded folder is the backup folder itself; refusing.
+    goto :eof
+)
+powershell -NoProfile -Command "try { if ($env:Resolved.StartsWith($env:BackupRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { exit 0 } else { exit 1 } } catch { exit 2 }" >nul 2>&1
+if errorlevel 2 (
+    set "Errors=1"
+    set /a FailCount+=1
+    call :PrintStatus " FAILED "
+    echo         Could not verify the recorded folder is outside the backup; refusing.
+    goto :eof
+)
+if not errorlevel 1 (
+    set "Errors=1"
+    set /a FailCount+=1
+    call :PrintStatus " FAILED "
+    echo         Recorded folder is inside the backup folder itself; refusing.
     goto :eof
 )
 if "!Resolved:~3!"=="" (
